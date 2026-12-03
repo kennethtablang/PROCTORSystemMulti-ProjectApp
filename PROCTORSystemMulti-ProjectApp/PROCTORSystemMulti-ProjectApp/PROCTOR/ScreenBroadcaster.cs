@@ -1,5 +1,6 @@
 using System.Collections.Concurrent;
 using System.Diagnostics;
+using PROCTOR.Media;
 using PROCTOR.Shared;
 using PROCTOR.Shared.Contracts;
 using SIPSorcery.Net;
@@ -28,6 +29,7 @@ public sealed class ScreenBroadcaster : IAsyncDisposable
     private VP8Codec? _encoder;
     private int _encW, _encH;
     private volatile bool _forceKey;
+    private volatile bool _keyframeRequested;   // a student lost packets (RTCP PLI/FIR)
 
     /// <summary>Raised (any thread) when the broadcast starts/stops or the viewer count changes.</summary>
     public event Action? Changed;
@@ -155,6 +157,12 @@ public sealed class ScreenBroadcaster : IAsyncDisposable
                 SdpMLineIndex = c.sdpMLineIndex,
             });
         };
+        // A student who lost packets waits for a keyframe; the capture loop sends one (at most one
+        // a second for the whole class, however many ask).
+        pc.OnReceiveReport += (_, media, report) =>
+        {
+            if (Vp8Feedback.IsKeyframeRequest(media, report)) _keyframeRequested = true;
+        };
         pc.onconnectionstatechange += state =>
         {
             if (state == RTCPeerConnectionState.connected) _forceKey = true;   // new viewer needs a keyframe
@@ -191,12 +199,19 @@ public sealed class ScreenBroadcaster : IAsyncDisposable
         var interval = TimeSpan.FromMilliseconds(1000.0 / BroadcastLimits.Fps);
         var clock = Stopwatch.StartNew();
         var due = TimeSpan.Zero;
-        TimeSpan? lastSent = null;
+        TimeSpan? lastSent = null, lastRequestedKey = null;
 
         while (!ct.IsCancellationRequested)
         {
             try
             {
+                if (_keyframeRequested && (lastRequestedKey is null || clock.Elapsed - lastRequestedKey.Value >= Vp8Feedback.MinKeyframeGap))
+                {
+                    _keyframeRequested = false;
+                    lastRequestedKey = clock.Elapsed;
+                    _forceKey = true;
+                }
+
                 var connected = _peers.Values.Where(p => p.connectionState == RTCPeerConnectionState.connected).ToArray();
                 // Own screen: the chosen resolution. A student's screen: their stream as it arrives (≤ Full HD).
                 var width = ShowingStudent is null ? Width : BroadcastLimits.Width;

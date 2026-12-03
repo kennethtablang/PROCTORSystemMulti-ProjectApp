@@ -51,4 +51,10 @@
 		<ProjectReference Include="..\..\PROCTOR\src\PROCTOR.Shared\PROCTOR.Shared.csproj" />
 	</ItemGroup>
 
+	<ItemGroup>
+		<!-- Safe VP8 receive/send helpers, shared source with the agent (it needs SIPSorcery, which
+		     PROCTOR.Shared deliberately doesn't reference). -->
+		<Compile Include="..\..\PROCTOR\src\PROCTOR.Agent\Media\Vp8Media.cs" Link="PROCTOR\Vp8Media.cs" />
+	</ItemGroup>
+
 </Project>

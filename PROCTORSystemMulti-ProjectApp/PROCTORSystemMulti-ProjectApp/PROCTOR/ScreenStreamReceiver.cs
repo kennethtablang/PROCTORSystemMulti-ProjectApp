@@ -1,8 +1,8 @@
+using PROCTOR.Media;
 using PROCTOR.Shared;
 using PROCTOR.Shared.Contracts;
 using SIPSorcery.Net;
 using SIPSorceryMedia.Abstractions;
-using Vpx.Net;
 
 namespace PROCTORSystemMulti_ProjectApp.PROCTOR;
 
@@ -20,6 +20,10 @@ namespace PROCTORSystemMulti_ProjectApp.PROCTOR;
 /// server relays SDP/ICE only between this authorised teacher↔student pair (FR-SEC-04); media is
 /// DTLS-SRTP encrypted end-to-end (NFR-SEC-03). The VP8 codec is pure managed, so decoding is
 /// identical on every teacher platform (NFR-PORT-01).
+///
+/// Frames are rebuilt from RTP packets by <see cref="Vp8Receiver"/>, never by SIPSorcery's own
+/// framer: a frame missing a lost packet must not reach the decoder, which would read outside its
+/// buffers and take the whole app down (see <see cref="Vp8FrameAssembler"/>).
 /// </summary>
 public sealed class ScreenStreamReceiver : IAsyncDisposable
 {
@@ -28,12 +32,15 @@ public sealed class ScreenStreamReceiver : IAsyncDisposable
     private readonly Action<string> _status;
     private readonly object _gate = new();
 
-    // Per-quality frame caps (see OnVideoFrame). Worst case for 40 thumbnails ≈ 40 × 640×640×4 ≈ 65 MB.
+    // Per-quality frame caps (see OnDecodedFrame). Worst case for 40 thumbnails ≈ 40 × 640×640×4 ≈ 65 MB.
     private const int MaxThumbW = 640;
     private const int MaxFocusW = StreamResolution.AbsoluteMaxWidth, MaxFocusH = 4096;
 
+    // Largest encoded frame accepted (reassembled VP8 focus keyframes can be large).
+    private const int MaxEncodedFrame = 2_000_000;
+
     private RTCPeerConnection? _pc;
-    private VP8Codec? _decoder;
+    private Vp8Receiver? _video;
     private volatile bool _disposed;
 
     public ScreenStreamReceiver(TeacherClient client, StudentTile tile, Action<string> status)
@@ -115,16 +122,17 @@ public sealed class ScreenStreamReceiver : IAsyncDisposable
             // A new offer always supersedes the previous stream.
             ClosePeerLocked();
 
-            var decoder = new VP8Codec();
             pc = new RTCPeerConnection(BuildConfig(_client.IceServers));
+            var peer = pc;
+            var video = new Vp8Receiver(pc, MaxEncodedFrame, KeyframeWithinCap, sample => OnDecodedFrame(peer, sample));
 
             // Receive-only VP8 video track that matches what the agent offers.
-            pc.addTrack(new MediaStreamTrack(decoder.SupportedFormats, MediaStreamStatusEnum.RecvOnly));
+            pc.addTrack(new MediaStreamTrack(video.SupportedFormats, MediaStreamStatusEnum.RecvOnly));
 
-            // Reassembled VP8 focus frames can be large; give the depacketiser headroom.
+            // SIPSorcery still runs its own framer alongside ours; keep its limit in line.
             // MUST come after addTrack — the setter dereferences the video stream, which
             // doesn't exist until a track is added (verified: NRE otherwise).
-            pc.MaxReconstructedVideoFrameSize = 2_000_000;
+            pc.MaxReconstructedVideoFrameSize = MaxEncodedFrame;
 
             pc.onicecandidate += candidate =>
             {
@@ -138,7 +146,10 @@ public sealed class ScreenStreamReceiver : IAsyncDisposable
                 });
             };
 
-            pc.OnVideoFrameReceived += (_, _, frame, _) => OnVideoFrame(pc, decoder, frame);
+            pc.OnRtpPacketReceived += (_, media, packet) =>
+            {
+                if (!_disposed && ReferenceEquals(peer, _pc)) video.OnRtpPacket(media, packet);
+            };
 
             pc.onconnectionstatechange += state =>
             {
@@ -175,14 +186,14 @@ public sealed class ScreenStreamReceiver : IAsyncDisposable
             {
                 _status($"Could not accept offer: {set}");
                 pc.close();
-                decoder.Dispose();
+                video.Dispose();
                 Failed = true;
                 return;
             }
 
             answer = pc.createAnswer();
             _pc = pc;
-            _decoder = decoder;
+            _video = video;
             AwaitingOffer = false;
             Interlocked.Exchange(ref _answeredTicks, DateTimeOffset.UtcNow.UtcTicks);
             Interlocked.Exchange(ref _connectedTicks, 0);
@@ -211,45 +222,29 @@ public sealed class ScreenStreamReceiver : IAsyncDisposable
         });
     }
 
-    private void OnVideoFrame(RTCPeerConnection source, VP8Codec decoder, byte[] frame)
+    private void OnDecodedFrame(RTCPeerConnection source, VideoSample sample)
     {
         if (_disposed || !ReferenceEquals(source, _pc)) return;
 
-        // Reject an oversized stream *before* the decoder allocates for it: a VP8 keyframe
-        // declares its size in its header, and inter frames can't change it.
-        if (!KeyframeWithinCap(frame)) return;
+        var w = (int)sample.Width;
+        var h = (int)sample.Height;
+        // Clamp to what we asked for before any sizing, so a hostile/buggy sender can't
+        // overflow the size math or make the teacher allocate huge buffers — 40 thumbnail
+        // tiles each forced to 8K would be gigabytes. The agent sends 480 px thumbnails
+        // and 1280 px focus frames; the caps leave headroom for other agent builds.
+        var (maxW, maxH) = Cap();
+        if (w <= 0 || w > maxW || h <= 0 || h > maxH || sample.Sample is null) return;
+        if (sample.Sample.Length < (long)w * h * 3) return;
 
-        try
-        {
-            // Decode the VP8 frame to BGR. DecodeVideo yields nothing until the first keyframe
-            // arrives, which is expected.
-            foreach (var sample in decoder.DecodeVideo(frame, VideoPixelFormatsEnum.Bgr, VideoCodecsEnum.VP8))
-            {
-                var w = (int)sample.Width;
-                var h = (int)sample.Height;
-                // Clamp to what we asked for before any sizing, so a hostile/buggy sender can't
-                // overflow the size math or make the teacher allocate huge buffers — 40 thumbnail
-                // tiles each forced to 8K would be gigabytes. The agent sends 480 px thumbnails
-                // and 1280 px focus frames; the caps leave headroom for other agent builds.
-                var (maxW, maxH) = Cap();
-                if (w <= 0 || w > maxW || h <= 0 || h > maxH || sample.Sample is null) continue;
-                if (sample.Sample.Length < (long)w * h * 3) continue;
-
-                _tile.Frame.WriteBgr(w, h, sample.Sample);
-                Interlocked.Exchange(ref _lastFrameTicks, DateTimeOffset.UtcNow.UtcTicks);
-            }
-        }
-        catch
-        {
-            // A corrupt frame shouldn't kill the stream; the next keyframe recovers it.
-        }
+        _tile.Frame.WriteBgr(w, h, sample.Sample);
+        Interlocked.Exchange(ref _lastFrameTicks, DateTimeOffset.UtcNow.UtcTicks);
     }
 
     /// <summary>
     /// VP8 keyframe header (RFC 6386 §9.1): 3-byte frame tag (bit 0 of byte 0 is 0 for a keyframe),
     /// start code 9D 01 2A, then 14-bit width and height. Non-keyframes pass (they inherit the
     /// already-checked keyframe size); a keyframe larger than the cap for the requested quality is
-    /// dropped, so the decoder never sizes buffers for it.
+    /// dropped before the decoder sizes buffers for it, and the stream waits for the next keyframe.
     /// </summary>
     private bool KeyframeWithinCap(byte[] frame)
     {
@@ -288,12 +283,13 @@ public sealed class ScreenStreamReceiver : IAsyncDisposable
     private void ClosePeerLocked()
     {
         var pc = _pc;
-        var decoder = _decoder;
+        var video = _video;
         _pc = null;
-        _decoder = null;
+        _video = null;
         try { pc?.close(); } catch { }
-        // Let any in-flight decode finish before freeing the codec.
-        if (decoder is not null) _ = Task.Delay(500).ContinueWith(_ => decoder.Dispose());
+        // Frees the decoder's memory once any in-flight decode finishes (Dispose shares the decode
+        // lock); off this thread so a slow decode doesn't hold up the new offer.
+        if (video is not null) _ = Task.Run(video.Dispose);
     }
 
     /// <summary>Stop viewing: tell the server (so the agent stops encoding, FR-STREAM-06) and close the peer.</summary>

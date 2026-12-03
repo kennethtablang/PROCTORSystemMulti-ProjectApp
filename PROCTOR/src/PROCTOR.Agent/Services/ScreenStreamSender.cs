@@ -4,6 +4,7 @@ using PROCTOR.Shared;
 using PROCTOR.Shared.Contracts;
 using Microsoft.AspNetCore.SignalR.Client;
 using Microsoft.Extensions.Logging;
+using PROCTOR.Media;
 using SIPSorcery.Net;
 using SIPSorceryMedia.Abstractions;
 using Vpx.Net;
@@ -42,6 +43,7 @@ public sealed class ScreenStreamSender : IAsyncDisposable
     private CancellationTokenSource? _loopCts;
     private Task? _loop;
     private volatile bool _disposed;
+    private volatile bool _keyframeRequested;   // the teacher lost packets (RTCP PLI/FIR)
     private bool _warnedEncode;
     private int _lastW, _lastH;
 
@@ -89,6 +91,13 @@ public sealed class ScreenStreamSender : IAsyncDisposable
                 SdpMid = candidate.sdpMid,
                 SdpMLineIndex = candidate.sdpMLineIndex,
             });
+        };
+
+        // After a lost packet the teacher drops frames until a keyframe; send one promptly rather
+        // than at the encoder's next scheduled keyframe (up to 30 encoded frames away).
+        pc.OnReceiveReport += (_, media, report) =>
+        {
+            if (Vp8Feedback.IsKeyframeRequest(media, report)) _keyframeRequested = true;
         };
 
         pc.onconnectionstatechange += state =>
@@ -177,7 +186,7 @@ public sealed class ScreenStreamSender : IAsyncDisposable
 
         _encoder.ForceKeyFrame();   // first frame a teacher sees must be a keyframe
         var clock = Stopwatch.StartNew();
-        TimeSpan? lastSent = null;
+        TimeSpan? lastSent = null, lastForcedKey = null;
         long frames = 0, skipped = 0;
 
         // Two-stage pipeline: while frame N is being VP8-encoded, frame N+1 is already being
@@ -228,9 +237,16 @@ public sealed class ScreenStreamSender : IAsyncDisposable
             {
                 if (frame is { } f && _pc is { connectionState: RTCPeerConnectionState.connected })
                 {
-                    var send = lastSent is null || f.Changed || at - lastSent.Value >= KeepAlive;
+                    var forceKey = _keyframeRequested && (lastForcedKey is null || at - lastForcedKey.Value >= Vp8Feedback.MinKeyframeGap);
+                    var send = lastSent is null || f.Changed || at - lastSent.Value >= KeepAlive || forceKey;
                     if (send)
                     {
+                        if (forceKey)
+                        {
+                            _keyframeRequested = false;
+                            lastForcedKey = at;
+                            _encoder.ForceKeyFrame();
+                        }
                         // A resolution change (display settings changed mid-stream) needs a new
                         // encoder: the managed VP8 codec sizes its buffers on first use and can't
                         // be resized, even with a keyframe. A fresh codec starts with a keyframe.

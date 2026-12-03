@@ -816,6 +816,18 @@ this document and `README.md` in sync with reality.
 Newest first. Each entry records what moved and why, so the status markers above stay
 traceable to real work.
 
+- **0.34 — 2026-12-03** (release 0.6.2)
+  - **Teacher app no longer closes when video packets are lost.** SIPSorcery joined RTP packets into
+    a VP8 frame without checking for gaps, and the managed VP8 decoder read outside its buffers on a
+    damaged frame (AccessViolationException: the app closed with no error). `Vp8FrameAssembler`
+    (shared source `PROCTOR.Agent/Media/Vp8Media.cs`) now builds frames itself from the RTP packets:
+    a frame with a missing, duplicate or stray packet is dropped, and so is everything after it
+    until the next keyframe. The same fix covers the student PC watching the teacher's broadcast.
+  - **Faster recovery after a loss.** The receiver asks for a keyframe (RTCP PLI, at most once a
+    second); the agent and the teacher's broadcast send one on request. Frozen tiles come back in
+    about a second instead of after the 8 s restart (older agents still use the restart).
+  - **Decoder memory freed.** SIPSorcery.VP8's Dispose kept every decoder's frame buffers (≈7 MB per
+    720p stream, on every tile switch or stream restart); `Vp8Decoder` releases them.
 - **0.33 — 2026-11-20** (release 0.6.1)
   - **Attendance by name.** The teacher asks the class (optional class name); every student PC shows
     a form (first name, last name, middle initial) that stays on top until submitted. The server
